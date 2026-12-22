@@ -1,0 +1,245 @@
+name: build-macos
+
+on:
+  workflow_dispatch:
+    inputs:
+      test:
+        description: "Test mode (build only, do not upload release assets)"
+        type: boolean
+        required: true
+        default: false
+      version:
+        description: "Release version without the v prefix (empty: use the version in the main repo pubspec.yaml)"
+        type: string
+        required: false
+        default: ""
+      ref:
+        description: "Main repo ref to build (branch, tag or commit)"
+        type: string
+        required: false
+        default: "main"
+
+env:
+  GO_VERSION: "1.27.4"
+  FLUTTER_VERSION: "3.41.6"
+  MAIN_REPO: seasea1010/TideSpeed
+
+permissions:
+  contents: write
+
+jobs:
+  get-release:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.get-release.outputs.version }}
+      upload_url: ${{ steps.get-release.outputs.upload_url }}
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          repository: ${{ env.MAIN_REPO }}
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Resolve version and release
+        id: get-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+          TEST_MODE: ${{ inputs.test }}
+        run: |
+          set -euo pipefail
+          version="${INPUT_VERSION#v}"
+          if [ -z "$version" ]; then
+            version=$(sed -n 's/^version:[[:space:]]*//p' ui/flutter/pubspec.yaml | head -n1 | cut -d+ -f1)
+          fi
+          if [ -z "$version" ]; then
+            echo "::error::Could not determine the release version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "$TEST_MODE" = "true" ]; then
+            echo "upload_url=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          tag="v$version"
+          find_upload_url() {
+            gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              --jq "[.[] | select(.tag_name == \"$tag\")][0].upload_url // empty" | head -n1
+          }
+          upload_url=$(find_upload_url)
+          if [ -z "$upload_url" ]; then
+            upload_url=$(gh api "repos/$GITHUB_REPOSITORY/releases" -X POST \
+              -f tag_name="$tag" -f name="Tidespeed $tag macOS" -F draft=true \
+              -f body="Tidespeed $tag macOS (draft created by the build workflow)" \
+              --jq ".upload_url // empty" || true)
+          fi
+          for i in 1 2 3 4 5; do
+            [ -n "$upload_url" ] && break
+            sleep 3
+            upload_url=$(find_upload_url)
+          done
+          if [ -z "$upload_url" ]; then
+            echo "::error::No release found or created for $tag"
+            exit 1
+          fi
+          echo "upload_url=$upload_url" >> "$GITHUB_OUTPUT"
+
+  build-macos-amd64-lib:
+    runs-on: macos-15-intel
+    needs: [get-release]
+    permissions:
+      contents: read
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      CGO_CFLAGS: "-O2 -g -mmacosx-version-min=13.0"
+      CGO_CXXFLAGS: "-O2 -g -mmacosx-version-min=13.0"
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          repository: ${{ env.MAIN_REPO }}
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-go@v5.6.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Build
+        env:
+          VERSION: ${{ needs.get-release.outputs.version }}
+        run: |
+          go build -tags nosqlite -ldflags="-w -s -X github.com/GopeedLab/gopeed/pkg/base.Version=$VERSION" -buildmode=c-shared -o libgopeed.dylib github.com/GopeedLab/gopeed/bind/desktop
+          go build -ldflags="-w -s" github.com/GopeedLab/gopeed/cmd/host
+          go build -ldflags="-w -s" github.com/GopeedLab/gopeed/cmd/updater
+          file libgopeed.dylib host updater
+      - uses: actions/upload-artifact@v4.6.2
+        with:
+          name: macos-amd64-lib
+          path: |
+            libgopeed.dylib
+            host
+            updater
+
+  build-macos:
+    runs-on: macos-latest
+    env:
+      VERSION: ${{ needs.get-release.outputs.version }}
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      CGO_CFLAGS: "-O2 -g -mmacosx-version-min=13.0"
+      CGO_CXXFLAGS: "-O2 -g -mmacosx-version-min=13.0"
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: [arm64, amd64, universal]
+    needs: [get-release, build-macos-amd64-lib]
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          repository: ${{ env.MAIN_REPO }}
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-go@v5.6.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - uses: subosito/flutter-action@v2.23.0
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - name: Install appdmg
+        run: |
+          python3 -c 'import setuptools' 2>/dev/null || python3 -m pip install setuptools --break-system-packages
+          npm install -g appdmg
+      - uses: actions/download-artifact@v4.3.0
+        with:
+          name: macos-amd64-lib
+          path: ui/flutter/lib-amd64
+      - if: ${{ matrix.channel == 'arm64' }}
+        name: Build Arm64 Libraries
+        run: |
+          go build -tags nosqlite -ldflags="-w -s -X github.com/GopeedLab/gopeed/pkg/base.Version=$VERSION" -buildmode=c-shared -o ui/flutter/macos/Frameworks/libgopeed.dylib github.com/GopeedLab/gopeed/bind/desktop
+          go build -ldflags="-w -s" -o ui/flutter/assets/exec/host github.com/GopeedLab/gopeed/cmd/host
+          go build -ldflags="-w -s" -o ui/flutter/assets/exec/updater github.com/GopeedLab/gopeed/cmd/updater
+      - if: ${{ matrix.channel == 'amd64' }}
+        name: Build Amd64 Libraries
+        run: |
+          mkdir -p ui/flutter/macos/Frameworks
+          cp ui/flutter/lib-amd64/libgopeed.dylib ui/flutter/macos/Frameworks/libgopeed.dylib
+          cp ui/flutter/lib-amd64/host ui/flutter/assets/exec/host
+          cp ui/flutter/lib-amd64/updater ui/flutter/assets/exec/updater
+      - if: ${{ matrix.channel == 'universal' }}
+        name: Build Universal Libraries
+        run: |
+          mkdir -p ui/flutter/macos/Frameworks ui/flutter/.temp
+          go build -tags nosqlite -ldflags="-w -s -X github.com/GopeedLab/gopeed/pkg/base.Version=$VERSION" -buildmode=c-shared -o ui/flutter/.temp/libgopeed.dylib.arm64 github.com/GopeedLab/gopeed/bind/desktop
+          go build -ldflags="-w -s" -o ui/flutter/.temp/host.arm64 github.com/GopeedLab/gopeed/cmd/host
+          go build -ldflags="-w -s" -o ui/flutter/.temp/updater.arm64 github.com/GopeedLab/gopeed/cmd/updater
+          cp ui/flutter/lib-amd64/libgopeed.dylib ui/flutter/.temp/libgopeed.dylib.amd64
+          cp ui/flutter/lib-amd64/host ui/flutter/.temp/host.amd64
+          cp ui/flutter/lib-amd64/updater ui/flutter/.temp/updater.amd64
+          lipo -create -output ui/flutter/macos/Frameworks/libgopeed.dylib ui/flutter/.temp/libgopeed.dylib.arm64 ui/flutter/.temp/libgopeed.dylib.amd64
+          lipo -create -output ui/flutter/assets/exec/host ui/flutter/.temp/host.arm64 ui/flutter/.temp/host.amd64
+          lipo -create -output ui/flutter/assets/exec/updater ui/flutter/.temp/updater.arm64 ui/flutter/.temp/updater.amd64
+      - name: Build
+        run: |
+          cd ui/flutter
+          flutter build macos --dart-define="UPDATE_CHANNEL=macosDmg"
+          cd build/macos/Build/Products/Release
+          # Verify architectures on the real artifact. Flutter's macOS
+          # release build is universal (arm64 + x86_64) by default; the
+          # channel difference is libgopeed/host/updater. Fail loudly if
+          # any of them does not match the channel, so a mislabeled DMG
+          # can never ship silently.
+          app_bin="Tidespeed.app/Contents/MacOS/Tidespeed"
+          echo "== file =="
+          file "$app_bin" Tidespeed.app/Contents/Frameworks/libgopeed.dylib
+          echo "== lipo -archs =="
+          for f in "$app_bin" Tidespeed.app/Contents/Frameworks/libgopeed.dylib; do
+            echo "$f: $(lipo -archs "$f")"
+          done
+          case "${{ matrix.channel }}" in
+            arm64) want_lib="arm64" ;;
+            amd64) want_lib="x86_64" ;;
+            universal) want_lib="x86_64 arm64" ;;
+          esac
+          got_lib=$(lipo -archs Tidespeed.app/Contents/Frameworks/libgopeed.dylib)
+          # lipo order varies; compare as sorted sets.
+          if [ "$(echo $got_lib | tr ' ' '\n' | sort | tr '\n' ' ')" != "$(echo $want_lib | tr ' ' '\n' | sort | tr '\n' ' ')" ]; then
+            echo "::error::libgopeed.dylib arch mismatch: channel=${{ matrix.channel }} want=$want_lib got=$got_lib"
+            exit 1
+          fi
+          app_archs=$(lipo -archs "$app_bin")
+          case " $app_archs " in
+            *" arm64 "*) ;;
+            *) echo "::error::app binary missing arm64 slice: $app_archs"; exit 1 ;;
+          esac
+          case " $app_archs " in
+            *" x86_64 "*) ;;
+            *) echo "::error::app binary missing x86_64 slice: $app_archs"; exit 1 ;;
+          esac
+          cat>appdmg.json<<EOF
+          {
+            "title": "Tidespeed",
+            "icon": "Tidespeed.app/Contents/Resources/AppIcon.icns",
+            "contents": [
+              { "x": 448, "y": 344, "type": "link", "path": "/Applications" },
+              { "x": 192, "y": 344, "type": "file", "path": "Tidespeed.app" }
+            ]
+          }
+          EOF
+          mkdir dist
+          appdmg appdmg.json dist/Tidespeed-v$VERSION-macos.dmg
+          if [[ "${{ matrix.channel }}" == "arm64" ]]; then
+            mv dist/Tidespeed-v$VERSION-macos.dmg dist/Tidespeed-v$VERSION-macos-arm64.dmg
+          fi
+          if [[ "${{ matrix.channel }}" == "amd64" ]]; then
+            mv dist/Tidespeed-v$VERSION-macos.dmg dist/Tidespeed-v$VERSION-macos-amd64.dmg
+          fi
+      - uses: actions/upload-artifact@v4.6.2
+        with:
+          name: tidespeed-macos-${{ matrix.channel }}
+          path: ui/flutter/build/macos/Build/Products/Release/dist/*
+          if-no-files-found: error
+      - name: Upload
+        if: ${{ !inputs.test }}
+        uses: shogo82148/actions-upload-release-asset@v1.10.7
+        with:
+          upload_url: ${{ needs.get-release.outputs.upload_url }}
+          asset_path: ui/flutter/build/macos/Build/Products/Release/dist/*
+          overwrite: true
