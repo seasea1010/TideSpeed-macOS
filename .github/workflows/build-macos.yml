@@ -1,5 +1,15 @@
 name: build-macos
 
+# SwiftUI native build (macos-native/ in the main repo).
+# Replaces the Flutter build; job structure, channels, DMG naming and
+# draft-release upload are unchanged from the Flutter workflow.
+#
+# amd64 is built natively on macos-15-intel instead of cross-building
+# with `swift build --arch x86_64` on an arm64 runner: the Intel runner
+# is already required for the amd64 Go library (cgo cannot cross-build
+# it), so the app build takes the certain path too. If Intel runners go
+# away, amd64 moves to the arm64 runner and needs a test-mode run first.
+
 on:
   workflow_dispatch:
     inputs:
@@ -21,7 +31,6 @@ on:
 
 env:
   GO_VERSION: "1.27.4"
-  FLUTTER_VERSION: "3.41.6"
   MAIN_REPO: seasea1010/TideSpeed
 
 permissions:
@@ -118,7 +127,7 @@ jobs:
             updater
 
   build-macos:
-    runs-on: macos-latest
+    runs-on: ${{ matrix.os }}
     env:
       VERSION: ${{ needs.get-release.outputs.version }}
       MACOSX_DEPLOYMENT_TARGET: "13.0"
@@ -127,7 +136,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        channel: [arm64, amd64, universal]
+        include:
+          - channel: arm64
+            os: macos-latest
+          - channel: amd64
+            os: macos-15-intel
+          - channel: universal
+            os: macos-latest
     needs: [get-release, build-macos-amd64-lib]
     steps:
       - uses: actions/checkout@v4.4.0
@@ -135,111 +150,61 @@ jobs:
           repository: ${{ env.MAIN_REPO }}
           ref: ${{ inputs.ref }}
           persist-credentials: false
-      - uses: actions/setup-go@v5.6.0
+      - if: ${{ matrix.channel != 'amd64' }}
+        uses: actions/setup-go@v5.6.0
         with:
           go-version: ${{ env.GO_VERSION }}
-      - uses: subosito/flutter-action@v2.23.0
-        with:
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          cache: true
       - name: Install appdmg
+        # Non-fatal: build-app.sh falls back to hdiutil when appdmg is absent.
         run: |
-          python3 -c 'import setuptools' 2>/dev/null || python3 -m pip install setuptools --break-system-packages
-          npm install -g appdmg
-      - uses: actions/download-artifact@v4.3.0
+          python3 -c 'import setuptools' 2>/dev/null || python3 -m pip install setuptools --break-system-packages || true
+          npm install -g appdmg || echo "::warning::appdmg install failed, DMG will be created with hdiutil"
+      - if: ${{ matrix.channel != 'arm64' }}
+        uses: actions/download-artifact@v4.3.0
         with:
           name: macos-amd64-lib
-          path: ui/flutter/lib-amd64
+          path: macos-native/.amd64-lib
       - if: ${{ matrix.channel == 'arm64' }}
         name: Build Arm64 Libraries
         run: |
-          go build -tags nosqlite -ldflags="-w -s -X github.com/GopeedLab/gopeed/pkg/base.Version=$VERSION" -buildmode=c-shared -o ui/flutter/macos/Frameworks/libgopeed.dylib github.com/GopeedLab/gopeed/bind/desktop
-          go build -ldflags="-w -s" -o ui/flutter/assets/exec/host github.com/GopeedLab/gopeed/cmd/host
-          go build -ldflags="-w -s" -o ui/flutter/assets/exec/updater github.com/GopeedLab/gopeed/cmd/updater
+          mkdir -p macos-native/Frameworks macos-native/exec
+          go build -tags nosqlite -ldflags="-w -s -X github.com/GopeedLab/gopeed/pkg/base.Version=$VERSION" -buildmode=c-shared -o macos-native/Frameworks/libgopeed.dylib github.com/GopeedLab/gopeed/bind/desktop
+          go build -ldflags="-w -s" -o macos-native/exec/host github.com/GopeedLab/gopeed/cmd/host
+          go build -ldflags="-w -s" -o macos-native/exec/updater github.com/GopeedLab/gopeed/cmd/updater
       - if: ${{ matrix.channel == 'amd64' }}
         name: Build Amd64 Libraries
         run: |
-          mkdir -p ui/flutter/macos/Frameworks
-          cp ui/flutter/lib-amd64/libgopeed.dylib ui/flutter/macos/Frameworks/libgopeed.dylib
-          cp ui/flutter/lib-amd64/host ui/flutter/assets/exec/host
-          cp ui/flutter/lib-amd64/updater ui/flutter/assets/exec/updater
+          mkdir -p macos-native/Frameworks macos-native/exec
+          cp macos-native/.amd64-lib/libgopeed.dylib macos-native/Frameworks/libgopeed.dylib
+          cp macos-native/.amd64-lib/host macos-native/exec/host
+          cp macos-native/.amd64-lib/updater macos-native/exec/updater
       - if: ${{ matrix.channel == 'universal' }}
         name: Build Universal Libraries
         run: |
-          mkdir -p ui/flutter/macos/Frameworks ui/flutter/.temp
-          go build -tags nosqlite -ldflags="-w -s -X github.com/GopeedLab/gopeed/pkg/base.Version=$VERSION" -buildmode=c-shared -o ui/flutter/.temp/libgopeed.dylib.arm64 github.com/GopeedLab/gopeed/bind/desktop
-          go build -ldflags="-w -s" -o ui/flutter/.temp/host.arm64 github.com/GopeedLab/gopeed/cmd/host
-          go build -ldflags="-w -s" -o ui/flutter/.temp/updater.arm64 github.com/GopeedLab/gopeed/cmd/updater
-          cp ui/flutter/lib-amd64/libgopeed.dylib ui/flutter/.temp/libgopeed.dylib.amd64
-          cp ui/flutter/lib-amd64/host ui/flutter/.temp/host.amd64
-          cp ui/flutter/lib-amd64/updater ui/flutter/.temp/updater.amd64
-          lipo -create -output ui/flutter/macos/Frameworks/libgopeed.dylib ui/flutter/.temp/libgopeed.dylib.arm64 ui/flutter/.temp/libgopeed.dylib.amd64
-          lipo -create -output ui/flutter/assets/exec/host ui/flutter/.temp/host.arm64 ui/flutter/.temp/host.amd64
-          lipo -create -output ui/flutter/assets/exec/updater ui/flutter/.temp/updater.arm64 ui/flutter/.temp/updater.amd64
+          mkdir -p macos-native/Frameworks macos-native/exec macos-native/.temp
+          go build -tags nosqlite -ldflags="-w -s -X github.com/GopeedLab/gopeed/pkg/base.Version=$VERSION" -buildmode=c-shared -o macos-native/.temp/libgopeed.dylib.arm64 github.com/GopeedLab/gopeed/bind/desktop
+          go build -ldflags="-w -s" -o macos-native/.temp/host.arm64 github.com/GopeedLab/gopeed/cmd/host
+          go build -ldflags="-w -s" -o macos-native/.temp/updater.arm64 github.com/GopeedLab/gopeed/cmd/updater
+          cp macos-native/.amd64-lib/libgopeed.dylib macos-native/.temp/libgopeed.dylib.amd64
+          cp macos-native/.amd64-lib/host macos-native/.temp/host.amd64
+          cp macos-native/.amd64-lib/updater macos-native/.temp/updater.amd64
+          lipo -create -output macos-native/Frameworks/libgopeed.dylib macos-native/.temp/libgopeed.dylib.arm64 macos-native/.temp/libgopeed.dylib.amd64
+          lipo -create -output macos-native/exec/host macos-native/.temp/host.arm64 macos-native/.temp/host.amd64
+          lipo -create -output macos-native/exec/updater macos-native/.temp/updater.arm64 macos-native/.temp/updater.amd64
       - name: Build
         run: |
-          cd ui/flutter
-          flutter build macos --dart-define="UPDATE_CHANNEL=macosDmg"
-          cd build/macos/Build/Products/Release
-          # Verify architectures on the real artifact. Flutter's macOS
-          # release build is universal (arm64 + x86_64) by default; the
-          # channel difference is libgopeed/host/updater. Fail loudly if
-          # any of them does not match the channel, so a mislabeled DMG
-          # can never ship silently.
-          app_bin="Tidespeed.app/Contents/MacOS/Tidespeed"
-          echo "== file =="
-          file "$app_bin" Tidespeed.app/Contents/Frameworks/libgopeed.dylib
-          echo "== lipo -archs =="
-          for f in "$app_bin" Tidespeed.app/Contents/Frameworks/libgopeed.dylib; do
-            echo "$f: $(lipo -archs "$f")"
-          done
-          case "${{ matrix.channel }}" in
-            arm64) want_lib="arm64" ;;
-            amd64) want_lib="x86_64" ;;
-            universal) want_lib="x86_64 arm64" ;;
-          esac
-          got_lib=$(lipo -archs Tidespeed.app/Contents/Frameworks/libgopeed.dylib)
-          # lipo order varies; compare as sorted sets.
-          if [ "$(echo $got_lib | tr ' ' '\n' | sort | tr '\n' ' ')" != "$(echo $want_lib | tr ' ' '\n' | sort | tr '\n' ' ')" ]; then
-            echo "::error::libgopeed.dylib arch mismatch: channel=${{ matrix.channel }} want=$want_lib got=$got_lib"
-            exit 1
-          fi
-          app_archs=$(lipo -archs "$app_bin")
-          case " $app_archs " in
-            *" arm64 "*) ;;
-            *) echo "::error::app binary missing arm64 slice: $app_archs"; exit 1 ;;
-          esac
-          case " $app_archs " in
-            *" x86_64 "*) ;;
-            *) echo "::error::app binary missing x86_64 slice: $app_archs"; exit 1 ;;
-          esac
-          cat>appdmg.json<<EOF
-          {
-            "title": "Tidespeed",
-            "icon": "Tidespeed.app/Contents/Resources/AppIcon.icns",
-            "contents": [
-              { "x": 448, "y": 344, "type": "link", "path": "/Applications" },
-              { "x": 192, "y": 344, "type": "file", "path": "Tidespeed.app" }
-            ]
-          }
-          EOF
-          mkdir dist
-          appdmg appdmg.json dist/Tidespeed-v$VERSION-macos.dmg
-          if [[ "${{ matrix.channel }}" == "arm64" ]]; then
-            mv dist/Tidespeed-v$VERSION-macos.dmg dist/Tidespeed-v$VERSION-macos-arm64.dmg
-          fi
-          if [[ "${{ matrix.channel }}" == "amd64" ]]; then
-            mv dist/Tidespeed-v$VERSION-macos.dmg dist/Tidespeed-v$VERSION-macos-amd64.dmg
-          fi
+          xcodebuild -version || true
+          swift --version
+          bash macos-native/scripts/build-app.sh "${{ matrix.channel }}" "$VERSION"
       - uses: actions/upload-artifact@v4.6.2
         with:
           name: tidespeed-macos-${{ matrix.channel }}
-          path: ui/flutter/build/macos/Build/Products/Release/dist/*
+          path: macos-native/dist/*.dmg
           if-no-files-found: error
       - name: Upload
         if: ${{ !inputs.test }}
         uses: shogo82148/actions-upload-release-asset@v1.10.7
         with:
           upload_url: ${{ needs.get-release.outputs.upload_url }}
-          asset_path: ui/flutter/build/macos/Build/Products/Release/dist/*
+          asset_path: macos-native/dist/*.dmg
           overwrite: true
