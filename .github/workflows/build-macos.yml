@@ -4,11 +4,14 @@ name: build-macos
 # Replaces the Flutter build; job structure, channels, DMG naming and
 # draft-release upload are unchanged from the Flutter workflow.
 #
-# amd64 is built natively on macos-15-intel instead of cross-building
-# with `swift build --arch x86_64` on an arm64 runner: the Intel runner
-# is already required for the amd64 Go library (cgo cannot cross-build
-# it), so the app build takes the certain path too. If Intel runners go
-# away, amd64 moves to the arm64 runner and needs a test-mode run first.
+# The amd64 Go library is built natively on macos-15-intel (cgo cannot
+# cross-build it), but the amd64 app itself is cross-built with
+# `swift build --arch x86_64` on macos-latest: the Intel runner ships
+# Xcode 16.4 / the macOS 15 SDK, which has no Liquid Glass API
+# (Glass / glassEffect are macOS 26 SDK symbols, and #available does
+# not help at compile time), so the SwiftUI app cannot compile there.
+# The universal channel already cross-builds its x86_64 slice the same
+# way on macos-latest, so this path is proven by every universal build.
 
 on:
   workflow_dispatch:
@@ -140,7 +143,7 @@ jobs:
           - channel: arm64
             os: macos-latest
           - channel: amd64
-            os: macos-15-intel
+            os: macos-latest
           - channel: universal
             os: macos-latest
     needs: [get-release, build-macos-amd64-lib]
