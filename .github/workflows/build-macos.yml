@@ -141,6 +141,35 @@ jobs:
             host
             updater
 
+  prepare-matrix:
+    # Job-level if conditions cannot reference the matrix context, so
+    # the selected channels are turned into the matrix itself here:
+    # channel=arm64 yields a one-entry matrix, channel=all yields all
+    # three. This keeps unselected channels from ever being queued.
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - name: Select channels
+        id: matrix
+        env:
+          CHANNEL: ${{ inputs.channel }}
+        run: |
+          set -euo pipefail
+          case "$CHANNEL" in
+            all)
+              matrix='{"include":[{"channel":"arm64","os":"macos-latest"},{"channel":"amd64","os":"macos-latest"},{"channel":"universal","os":"macos-latest"}]}'
+              ;;
+            arm64|amd64|universal)
+              matrix="{\"include\":[{\"channel\":\"$CHANNEL\",\"os\":\"macos-latest\"}]}"
+              ;;
+            *)
+              echo "::error::Unknown channel: $CHANNEL"
+              exit 1
+              ;;
+          esac
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
   build-macos:
     runs-on: ${{ matrix.os }}
     env:
@@ -150,24 +179,16 @@ jobs:
       CGO_CXXFLAGS: "-O2 -g -mmacosx-version-min=13.0"
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - channel: arm64
-            os: macos-latest
-          - channel: amd64
-            os: macos-latest
-          - channel: universal
-            os: macos-latest
-    needs: [get-release, build-macos-amd64-lib]
+      matrix: ${{ fromJSON(needs.prepare-matrix.outputs.matrix) }}
+    needs: [get-release, build-macos-amd64-lib, prepare-matrix]
     # always() so a skipped amd64-lib job (channel=arm64) does not skip
-    # this job too; the result checks keep real failures fatal. Only the
-    # selected matrix channel runs unless channel=all.
+    # this job too; the result checks keep real failures fatal.
     if: >-
       ${{ always() && !cancelled()
       && needs.get-release.result == 'success'
+      && needs.prepare-matrix.result == 'success'
       && (needs.build-macos-amd64-lib.result == 'success'
-      || needs.build-macos-amd64-lib.result == 'skipped')
-      && (inputs.channel == 'all' || inputs.channel == matrix.channel) }}
+      || needs.build-macos-amd64-lib.result == 'skipped') }}
     steps:
       - uses: actions/checkout@v4.4.0
         with:
