@@ -31,6 +31,16 @@ on:
         type: string
         required: false
         default: "main"
+      channel:
+        description: "Channel to build (all: arm64 + amd64 + universal)"
+        type: choice
+        required: true
+        default: "all"
+        options:
+          - all
+          - arm64
+          - amd64
+          - universal
 
 env:
   GO_VERSION: "1.27.4"
@@ -96,6 +106,8 @@ jobs:
           echo "upload_url=$upload_url" >> "$GITHUB_OUTPUT"
 
   build-macos-amd64-lib:
+    # The amd64 library is only needed by the amd64/universal channels.
+    if: ${{ inputs.channel != 'arm64' }}
     runs-on: macos-15-intel
     needs: [get-release]
     permissions:
@@ -147,6 +159,15 @@ jobs:
           - channel: universal
             os: macos-latest
     needs: [get-release, build-macos-amd64-lib]
+    # always() so a skipped amd64-lib job (channel=arm64) does not skip
+    # this job too; the result checks keep real failures fatal. Only the
+    # selected matrix channel runs unless channel=all.
+    if: >-
+      ${{ always() && !cancelled()
+      && needs.get-release.result == 'success'
+      && (needs.build-macos-amd64-lib.result == 'success'
+      || needs.build-macos-amd64-lib.result == 'skipped')
+      && (inputs.channel == 'all' || inputs.channel == matrix.channel) }}
     steps:
       - uses: actions/checkout@v4.4.0
         with:
