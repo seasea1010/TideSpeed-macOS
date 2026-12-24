@@ -49,18 +49,48 @@ env:
 permissions:
   contents: write
 
+# A newer dispatch for the same channel supersedes a queued older one,
+# so stale runs do not hold macOS runner queue slots.
+concurrency:
+  group: build-macos-${{ inputs.channel }}
+  cancel-in-progress: true
+
 jobs:
   get-release:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.get-release.outputs.version }}
       upload_url: ${{ steps.get-release.outputs.upload_url }}
+      matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4.4.0
         with:
           repository: ${{ env.MAIN_REPO }}
           ref: ${{ inputs.ref }}
           persist-credentials: false
+      # Matrix selection lives here instead of its own ubuntu job: one
+      # less job startup before the macOS job can enter the queue.
+      # Job-level if cannot reference matrix, so the selected channels
+      # become the matrix itself (unselected channels are never queued).
+      - name: Select channels
+        id: matrix
+        env:
+          CHANNEL: ${{ inputs.channel }}
+        run: |
+          set -euo pipefail
+          case "$CHANNEL" in
+            all)
+              matrix='{"include":[{"channel":"arm64","os":"macos-26"},{"channel":"amd64","os":"macos-26"},{"channel":"universal","os":"macos-26"}]}'
+              ;;
+            arm64|amd64|universal)
+              matrix="{\"include\":[{\"channel\":\"$CHANNEL\",\"os\":\"macos-26\"}]}"
+              ;;
+            *)
+              echo "::error::Unknown channel: $CHANNEL"
+              exit 1
+              ;;
+          esac
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
       - name: Resolve version and release
         id: get-release
         env:
@@ -129,9 +159,11 @@ jobs:
         env:
           VERSION: ${{ needs.get-release.outputs.version }}
         run: |
-          go build -tags nosqlite -ldflags="-w -s -X github.com/GopeedLab/gopeed/pkg/base.Version=$VERSION" -buildmode=c-shared -o libgopeed.dylib github.com/GopeedLab/gopeed/bind/desktop
-          go build -ldflags="-w -s" github.com/GopeedLab/gopeed/cmd/host
-          go build -ldflags="-w -s" github.com/GopeedLab/gopeed/cmd/updater
+          pids=""
+          go build -tags nosqlite -ldflags="-w -s -X github.com/GopeedLab/gopeed/pkg/base.Version=$VERSION" -buildmode=c-shared -o libgopeed.dylib github.com/GopeedLab/gopeed/bind/desktop & pids="$pids $!"
+          go build -ldflags="-w -s" github.com/GopeedLab/gopeed/cmd/host & pids="$pids $!"
+          go build -ldflags="-w -s" github.com/GopeedLab/gopeed/cmd/updater & pids="$pids $!"
+          status=0; for pid in $pids; do wait $pid || status=1; done; [ $status -eq 0 ]
           file libgopeed.dylib host updater
       - uses: actions/upload-artifact@v4.6.2
         with:
@@ -141,37 +173,11 @@ jobs:
             host
             updater
 
-  prepare-matrix:
-    # Job-level if conditions cannot reference the matrix context, so
-    # the selected channels are turned into the matrix itself here:
-    # channel=arm64 yields a one-entry matrix, channel=all yields all
-    # three. This keeps unselected channels from ever being queued.
-    runs-on: ubuntu-latest
-    outputs:
-      matrix: ${{ steps.matrix.outputs.matrix }}
-    steps:
-      - name: Select channels
-        id: matrix
-        env:
-          CHANNEL: ${{ inputs.channel }}
-        run: |
-          set -euo pipefail
-          case "$CHANNEL" in
-            all)
-              matrix='{"include":[{"channel":"arm64","os":"macos-latest"},{"channel":"amd64","os":"macos-latest"},{"channel":"universal","os":"macos-latest"}]}'
-              ;;
-            arm64|amd64|universal)
-              matrix="{\"include\":[{\"channel\":\"$CHANNEL\",\"os\":\"macos-latest\"}]}"
-              ;;
-            *)
-              echo "::error::Unknown channel: $CHANNEL"
-              exit 1
-              ;;
-          esac
-          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
-
   build-macos:
     runs-on: ${{ matrix.os }}
+    # Caps a hung build; queue wait is not counted here and GitHub
+    # cancels unacquired jobs itself after ~15 minutes.
+    timeout-minutes: 30
     env:
       VERSION: ${{ needs.get-release.outputs.version }}
       MACOSX_DEPLOYMENT_TARGET: "13.0"
@@ -179,14 +185,13 @@ jobs:
       CGO_CXXFLAGS: "-O2 -g -mmacosx-version-min=13.0"
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.prepare-matrix.outputs.matrix) }}
-    needs: [get-release, build-macos-amd64-lib, prepare-matrix]
+      matrix: ${{ fromJSON(needs.get-release.outputs.matrix) }}
+    needs: [get-release, build-macos-amd64-lib]
     # always() so a skipped amd64-lib job (channel=arm64) does not skip
     # this job too; the result checks keep real failures fatal.
     if: >-
       ${{ always() && !cancelled()
       && needs.get-release.result == 'success'
-      && needs.prepare-matrix.result == 'success'
       && (needs.build-macos-amd64-lib.result == 'success'
       || needs.build-macos-amd64-lib.result == 'skipped') }}
     steps:
@@ -199,11 +204,6 @@ jobs:
         uses: actions/setup-go@v5.6.0
         with:
           go-version: ${{ env.GO_VERSION }}
-      - name: Install appdmg
-        # Non-fatal: build-app.sh falls back to hdiutil when appdmg is absent.
-        run: |
-          python3 -c 'import setuptools' 2>/dev/null || python3 -m pip install setuptools --break-system-packages || true
-          npm install -g appdmg || echo "::warning::appdmg install failed, DMG will be created with hdiutil"
       - if: ${{ matrix.channel != 'arm64' }}
         uses: actions/download-artifact@v4.3.0
         with:
@@ -213,9 +213,11 @@ jobs:
         name: Build Arm64 Libraries
         run: |
           mkdir -p macos-native/Frameworks macos-native/exec
-          go build -tags nosqlite -ldflags="-w -s -X github.com/GopeedLab/gopeed/pkg/base.Version=$VERSION" -buildmode=c-shared -o macos-native/Frameworks/libgopeed.dylib github.com/GopeedLab/gopeed/bind/desktop
-          go build -ldflags="-w -s" -o macos-native/exec/host github.com/GopeedLab/gopeed/cmd/host
-          go build -ldflags="-w -s" -o macos-native/exec/updater github.com/GopeedLab/gopeed/cmd/updater
+          pids=""
+          go build -tags nosqlite -ldflags="-w -s -X github.com/GopeedLab/gopeed/pkg/base.Version=$VERSION" -buildmode=c-shared -o macos-native/Frameworks/libgopeed.dylib github.com/GopeedLab/gopeed/bind/desktop & pids="$pids $!"
+          go build -ldflags="-w -s" -o macos-native/exec/host github.com/GopeedLab/gopeed/cmd/host & pids="$pids $!"
+          go build -ldflags="-w -s" -o macos-native/exec/updater github.com/GopeedLab/gopeed/cmd/updater & pids="$pids $!"
+          status=0; for pid in $pids; do wait $pid || status=1; done; [ $status -eq 0 ]
       - if: ${{ matrix.channel == 'amd64' }}
         name: Build Amd64 Libraries
         run: |
@@ -227,9 +229,11 @@ jobs:
         name: Build Universal Libraries
         run: |
           mkdir -p macos-native/Frameworks macos-native/exec macos-native/.temp
-          go build -tags nosqlite -ldflags="-w -s -X github.com/GopeedLab/gopeed/pkg/base.Version=$VERSION" -buildmode=c-shared -o macos-native/.temp/libgopeed.dylib.arm64 github.com/GopeedLab/gopeed/bind/desktop
-          go build -ldflags="-w -s" -o macos-native/.temp/host.arm64 github.com/GopeedLab/gopeed/cmd/host
-          go build -ldflags="-w -s" -o macos-native/.temp/updater.arm64 github.com/GopeedLab/gopeed/cmd/updater
+          pids=""
+          go build -tags nosqlite -ldflags="-w -s -X github.com/GopeedLab/gopeed/pkg/base.Version=$VERSION" -buildmode=c-shared -o macos-native/.temp/libgopeed.dylib.arm64 github.com/GopeedLab/gopeed/bind/desktop & pids="$pids $!"
+          go build -ldflags="-w -s" -o macos-native/.temp/host.arm64 github.com/GopeedLab/gopeed/cmd/host & pids="$pids $!"
+          go build -ldflags="-w -s" -o macos-native/.temp/updater.arm64 github.com/GopeedLab/gopeed/cmd/updater & pids="$pids $!"
+          status=0; for pid in $pids; do wait $pid || status=1; done; [ $status -eq 0 ]
           cp macos-native/.amd64-lib/libgopeed.dylib macos-native/.temp/libgopeed.dylib.amd64
           cp macos-native/.amd64-lib/host macos-native/.temp/host.amd64
           cp macos-native/.amd64-lib/updater macos-native/.temp/updater.amd64
@@ -237,9 +241,9 @@ jobs:
           lipo -create -output macos-native/exec/host macos-native/.temp/host.arm64 macos-native/.temp/host.amd64
           lipo -create -output macos-native/exec/updater macos-native/.temp/updater.arm64 macos-native/.temp/updater.amd64
       - name: Build
+        # No appdmg install: npm install -g appdmg cost tens of seconds
+        # per run and build-app.sh already falls back to hdiutil.
         run: |
-          xcodebuild -version || true
-          swift --version
           bash macos-native/scripts/build-app.sh "${{ matrix.channel }}" "$VERSION"
       - uses: actions/upload-artifact@v4.6.2
         with:
